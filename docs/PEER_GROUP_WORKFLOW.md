@@ -29,7 +29,7 @@
 | `data/company-industry.json` | 전 상장사 | 종목코드 ↔ 회사명 ↔ KSIC 업종코드 + 시장구분/결산월/상장일 | `search_by_industry` |
 | `data/peer-snapshot/20250331.json.gz`<br>`… 20250630 / 20250930 / 20251231` | 각 ~2,590 | **Peer 모집단 스냅샷** (분기말 시점 고정, 불변)<br>사업의 개요 + 부문별 매출(매출 및 수주상황 표)<br>배제판단 플래그 (스팩/지주사/리츠/12월외결산/관리종목)<br>근거 보고서 메타 (rceptNo/유형/접수일) | `peergroup_get_population` |
 | `data/business-cache/2025.json.gz` | 2,611 / 2,617 (99.8%) | 사업보고서 "II. 사업의 내용" 본문 (주요 제품 및 서비스) | `get_business_content` |
-| `data/valuation-cache/20250331.json`<br>`data/valuation-cache/20250630.json`<br>`data/valuation-cache/20250930.json`<br>`data/valuation-cache/20251231.json` | 각 2,617 | **이자부부채** (유동/비유동 세부)<br>**비지배지분**<br>**세전이익**<br>**주식수**·현금·자본·실적<br>(베타·종가·시가총액은 저장하지 않음 - 요청 때 이용자 키로 계산) | `valuation_get_data` |
+| `data/valuation-cache/20250331.json`<br>`… 20250630 / 20250930 / 20251231`<br>`… 20260331 / 20260630` | 각 ~2,590 | **이자부부채** (유동/비유동 세부)<br>**비지배지분**<br>**세전이익**<br>**주식수**·현금·자본·실적<br>(베타·종가·시가총액은 저장하지 않음 - 요청 때 이용자 키로 계산) | `valuation_get_data` |
 | `data/corp-codes.json` | 전 상장사 | 종목코드 ↔ DART corp_code | (내부) |
 
 ### 핵심 원칙
@@ -69,6 +69,27 @@ peergroup_get_population(valuation_date="20251231", industry_code="264")
 - 업종코드를 모르면 먼저 `search_by_industry(query="반도체")` 로 코드를 해석하세요. 단, **모집단 확정은 반드시 `peergroup_get_population`** — `search_by_industry` 는 최신 목록 기준이라 시점이 고정되지 않습니다.
 - 반환: 모집단 로스터 전체 (종목코드/회사명/시장/업종 + 배제판단 플래그) + `meta.populationHash`.
 - **플래그로 1차 배제 판단**: `isSpac`(기업인수목적), `isHolding`(지주사), `isReit`, `fiscalMonthNot12`(12월외결산), `isAdministrative`(관리종목)는 통상 Peer 부적격 후보입니다. 자동 배제가 아니라 평가 목적에 따라 판단하되, 배제 사유를 기록하세요.
+
+#### 스냅샷 지연 경고 (`meta.snapshotStale`, 2026-11-29 추가)
+
+`peergroup_get_population` 은 기준일 이하 가장 최근 스냅샷으로 답합니다(floor). 분기 수집이 실패해 중간 분기말 스냅샷이 빠지면 **오류 없이 더 이른 스냅샷으로 답합니다** - 2026-11-29 에 `valuation_date="20260930"` 요청이 `snapshotDate="20251231"`(273일 전)로 답한 일이 있었습니다. 그래서 응답 `meta` 에 아래 필드가 붙습니다.
+
+| 필드 | 뜻 |
+|---|---|
+| `expectedSnapshotDate` | 기준일 이하 마지막 분기말 - 이 날짜 스냅샷이 있어야 정상 (예: 20261115 → 20260930) |
+| `snapshotLagDays` | 기준일 - `snapshotDate` (일). 분기 중간 기준일이면 0~91 이 정상 |
+| `snapshotStale` | `snapshotDate < expectedSnapshotDate` 이면 `true` (중간 분기말 스냅샷이 빠짐) |
+| `missingSnapshotDates` | `snapshotStale` 일 때만 - 서버에 없는 분기말 목록 |
+| `warning` | `snapshotStale` 일 때만 - 사용자에게 그대로 전할 경고 문장 |
+
+`snapshotStale=false` 이면 `snapshotLagDays` 만 확인하고 그대로 진행합니다. 분기 중간 기준일(예: 20261115 → 20260930 스냅샷, 46일)은 정상입니다.
+
+**`snapshotStale=true` 일 때 대응 순서**
+
+1. 모집단을 확정하지 않는다. `warning` 문장을 사용자에게 그대로 전하고, `snapshotDate`·`expectedSnapshotDate`·`missingSnapshotDates` 를 함께 보여 준다.
+2. 원인을 구분한다. 오늘이 `expectedSnapshotDate` 다음 달 1~12일이면(분기 수집 기간) 수집이 끝나기를 기다린다. 그 뒤인데도 없으면 수집 실패이므로 서버 관리자에게 그 분기말 스냅샷 수집을 요청한다.
+3. 기다릴 수 없어 옛 스냅샷으로 진행하기로 사용자가 정하면, 조서에 `snapshotDate`·`expectedSnapshotDate`·`snapshotLagDays` 와 "그 사이 신규 상장·업종 변경·상장폐지 미반영"을 적고, 그 기간 상장·폐지 종목은 `search_by_industry`(최신 목록)로 따로 대조한다. 이 판단은 사람이 한다.
+4. 빠진 스냅샷이 수집되면 같은 입력의 `snapshotDate`·`populationHash` 가 바뀐다. 다시 조회해 새 해시로 조서를 고친다.
 
 ### Step 2b — 개요·부문별 매출 기반 정성 필터링
 
@@ -184,7 +205,7 @@ valuation_get_data(
 | 분기/반기 보고서 재무, 전체 계정 | ❌ 라이브 | `dart_get_financials` |
 | 사업연도 2025 외 (예: 2023 사업보고서) | ❌ 라이브 | `get_business_content(year="2023")` (DART 실시간 다운로드) |
 
-캐시 miss가 발생하면 각 도구가 **자동으로** 라이브 API 폴백을 수행합니다 (워크플로우 #6). 에이전트가 별도 처리할 필요는 없습니다. **예외: `peergroup_get_population` 은 결정론이 목적이므로 절대 라이브로 폴백하지 않습니다** — 스냅샷이 없는 기준일이면 에러와 함께 사용 가능한 날짜 목록을 반환합니다.
+캐시 miss가 발생하면 각 도구가 **자동으로** 라이브 API 폴백을 수행합니다 (워크플로우 #6). 에이전트가 별도 처리할 필요는 없습니다. **예외: `peergroup_get_population` 은 결정론이 목적이므로 절대 라이브로 폴백하지 않습니다** — 기준일 이전 스냅샷이 하나도 없으면 에러와 함께 사용 가능한 날짜 목록을 반환하고, 더 이른 스냅샷으로 내려가 답했으면 `meta.snapshotStale=true`·`meta.warning` 을 붙입니다(Step 2a 스냅샷 지연 경고).
 
 ---
 
@@ -201,6 +222,7 @@ valuation_get_data(
 | `valuation_date` 를 모른 채 오늘 날짜로 호출 | 사용자에게 평가기준일 확인 후 호출 |
 | "Peer 30개 다 뽑아서 데이터 비교" | Step 2b에서 5~10개로 좁힌 뒤 Step 4 |
 | 조서에 Peer 목록만 기록 | `snapshotDate` + `populationHash` + 배제 사유까지 기록 (재현성 증빙) |
+| `meta.warning` 을 무시하고 옛 스냅샷 모집단을 확정 | `snapshotStale=true` 면 사용자에게 알리고 수집을 기다리거나, 차이를 조서에 적기로 사람이 정한 뒤 진행 |
 
 ---
 
@@ -251,6 +273,7 @@ Peer Group 워크플로우를 수행하기 전 에이전트가 확인할 항목:
 
 - [ ] 피평가 기업 종목코드·업종코드 확정 (Step 1)
 - [ ] `peergroup_get_population`으로 모집단 확정 — **`snapshotDate` + `populationHash` 를 산출물(조서)에 기록** (Step 2a)
+- [ ] `meta.snapshotStale` 확인 - `true` 면 `warning` 을 사용자에게 전하고 대응 순서대로 (Step 2a)
 - [ ] 플래그(스팩/지주사/리츠/12월외결산/관리종목) 기반 1차 배제 + 사유 기록 (Step 2a)
 - [ ] `include_content=true` 페이지 순회로 개요·부문별 매출 정성 필터링 (Step 2b)
 - [ ] 최종 Peer 5~10개 배열 구성 (배제 사유 기록)

@@ -7,6 +7,7 @@ import {
   resolveSnapshotDate,
   type PeerSnapshotCompany,
 } from "../cache/peer-snapshot";
+import { assessSnapshotLag, todayKst } from "../cache/snapshot-lag";
 import { getIndustryName } from "../opendart/ksic-codes";
 import { handleApiError } from "../utils/error-handler";
 
@@ -88,6 +89,7 @@ export function registerPeergroupPopulationTool(server: McpServer): void {
 
 [결정론 규칙]
 - 평가기준일 이하 중 가장 최근 분기말 스냅샷으로 해석 (응답 meta.snapshotDate 로 echo)
+- 기준일 이하 마지막 분기말(meta.expectedSnapshotDate) 스냅샷이 없으면 오류 없이 더 이른 스냅샷으로 답하고 meta.snapshotStale=true·meta.warning 을 붙입니다. 이때 모집단을 확정하지 말고 warning 을 사용자에게 그대로 전하세요 (빠진 스냅샷이 수집되면 snapshotDate·populationHash 가 바뀝니다)
 - 업종 매칭: industryCode 가 industry_code 로 시작하는 종목 (접두 자릿수 = 매칭 깊이)
 - 정렬: 종목코드 오름차순 고정
 - meta.populationHash: 모집단 종목코드의 sha256 앞 12자 — 조서에 snapshotDate 와 함께 기록하면 사후 재현 검증 가능
@@ -151,9 +153,21 @@ export function registerPeergroupPopulationTool(server: McpServer): void {
           .digest("hex")
           .slice(0, 12);
 
+        // 기준일과 스냅샷 날짜 차이 — 중간 분기말 스냅샷이 빠졌으면 경고
+        const lag = assessSnapshotLag(
+          params.valuation_date,
+          snapshotDate,
+          await getAvailableSnapshotDates(),
+          todayKst(),
+        );
+
         const meta = {
           snapshotDate,
           valuationDate: params.valuation_date,
+          expectedSnapshotDate: lag.expectedSnapshotDate,
+          snapshotLagDays: lag.snapshotLagDays,
+          snapshotStale: lag.snapshotStale,
+          ...(lag.snapshotStale ? { missingSnapshotDates: lag.missingSnapshotDates, warning: lag.warning } : {}),
           industryPrefix: params.industry_code,
           industryPrefixName: getIndustryName(params.industry_code),
           market: params.market,
