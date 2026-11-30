@@ -9,7 +9,8 @@
     "collect:peer-snapshot": "tsx scripts/collect-peer-snapshot.ts",
     "collect:valuation": "tsx scripts/collect-valuation-cache.ts",
     "test:ibd": "tsx scripts/test-ibd-engine.ts",
-    "test:snapshot-lag": "tsx scripts/test-snapshot-lag.ts"
+    "test:snapshot-lag": "tsx scripts/test-snapshot-lag.ts",
+    "test:collect-guards": "tsx scripts/test-collect-guards.ts"
   },
   "engines": {
     "node": ">=18"

@@ -4,7 +4,9 @@
  *   npx tsx scripts/check-valuation-cache.ts            # 엔진 v2 로 만든 모든 기준일
  *   npx tsx scripts/check-valuation-cache.ts 20260630   # 지정 기준일
  *
- * 기준을 넘으면 종료코드 1 — 워크플로가 커밋하지 않는다.
+ *   npx tsx scripts/check-valuation-cache.ts --failed-out f.json  # 기준을 넘은 기준일 목록을 JSON 으로 남김
+ *
+ * 기준을 넘으면 종료코드 1 — 워크플로는 그 기준일 파일만 빼고(--failed-out) Peer 스냅샷 등 나머지는 커밋한다.
  */
 import fs from "fs";
 import path from "path";
@@ -41,11 +43,16 @@ const v2 = all.filter((d) => {
   const m = path.join(DIR, `${d}.meta.json`);
   return fs.existsSync(m) && JSON.parse(fs.readFileSync(m, "utf8")).engine?.startsWith("ibd-v2");
 });
+const failedOutIdx = process.argv.indexOf("--failed-out");
+const failedOut = failedOutIdx >= 0 ? process.argv[failedOutIdx + 1] : null;
 const targets = process.argv.slice(2).filter((a) => /^\d{8}$/.test(a));
 const dates = targets.length ? targets : v2;
 
 let failed = false;
+const failedDates: string[] = [];
 for (const d of dates) {
+  const failedBefore: boolean = failed;
+  failed = false;
   const meta = JSON.parse(fs.readFileSync(path.join(DIR, `${d}.meta.json`), "utf8"));
   const s = meta.stats as Record<string, number>;
   const n = s.total || 1;
@@ -101,6 +108,10 @@ for (const d of dates) {
     `  · 금융업 제외 ${s.ibdExcluded}, 주석 보충 ${s.xbrlSupplemented}, 주식수 단위 보정 ${s.sharesFixed}` +
       (s.ibdPartial != null ? `, 이자부부채 일부 누락 가능(partial) ${s.ibdPartial}, 품질 보류 ${s.qualityHeld ?? 0}` : ""),
   );
+  if (failed) failedDates.push(d);
+  failed = failed || failedBefore;
 }
+if (failedOut) fs.writeFileSync(failedOut, JSON.stringify(failedDates) + "\n");
+if (failedDates.length) console.log(`\n기준 초과 기준일: ${failedDates.join(", ")}`);
 if (!dates.length) console.log("검사할 기준일 없음(엔진 v2 캐시 없음)");
 process.exit(failed ? 1 : 0);

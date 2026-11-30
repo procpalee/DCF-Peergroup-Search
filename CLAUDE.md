@@ -44,7 +44,9 @@ Caches and builders (all under `data/`, loaded via `process.cwd()`-relative path
   Regression: `npm run test:ibd` (fixtures in `tests/fixtures/ibd` + `tests/fixtures/ibd-gold`, expectations in `tests/ibd-expected.json`, synthetic rule cases). Quality gate: `scripts/check-valuation-cache.ts`.
 - Data files are read through `src/services/cache/data-files.ts` (bundle first, then Vercel Blob at `KVD_BLOB_BASE_URL`); `data/manifest.json`
   (`scripts/build-data-manifest.ts`) lists dates that exist only in Blob. Upload with `scripts/upload-data-blob.ts`.
-- Automation: `.github/workflows/collect-quarterly.yml` (quarter-end collection, resumable across DART daily limits via actions/cache) and
+- Automation: `.github/workflows/collect-quarterly.yml` (quarter-end collection, resumable across DART daily limits via actions/cache/save `if: always()`;
+  collector exit codes 0 done / 2 resume / 3 DART outage - `src/services/opendart/dart-outage.ts`; quality-gate failures drop only the failing valuation dates (`check-valuation-cache.ts --failed-out`) so the Peer snapshot still commits;
+  failures, outages and a missing latest quarter on the last cron day open/comment a `collect-failure` issue; `npm run test:collect-guards`) and
   `refresh-reference.yml` (weekly corp codes / industry). LLM summaries (`summarize-peer-snapshot.ts`) stay manual.
 - `data/business-cache/{year}.json.gz` — `scripts/collect-business-cache.ts` (full "사업의 내용" markdown).
 - `data/peer-snapshot/{quarter-end}.json.gz` — `scripts/collect-peer-snapshot.ts`; run shortly after each quarter-end (build lag loses delisted companies). Section slicing lives in `src/services/opendart/section-slicer.ts`; as-of report selection in `document-parser.ts` (`fetchBusinessContentAsOf`). After collecting, run `scripts/summarize-peer-snapshot.ts <date>` to add `overviewSummary`/`segmentsSummary` (LLM via `claude -p`, frozen once generated) and `segmentsBrief` (deterministic revenue-table slice, fallback) — `peergroup_get_population`'s default `content_mode="summary"` reads these fields (segmentsSummary → segmentsBrief → full text).

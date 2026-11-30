@@ -33,6 +33,7 @@ import { fetchPeriodicReports, selectAsOfReport, monthsBeforeDate, type AsOfRepo
 import { fetchFinForReport, emptyFin, type FinResult } from "../src/services/valuation/asof-financials";
 import { createFsRawStore } from "../src/services/valuation/raw-store-fs";
 import type { DartListDoc } from "../src/services/opendart/document-parser";
+import { DartOutageError, EXIT, isDartLimitError, isDartOutage } from "../src/services/opendart/dart-outage";
 
 // ─── 설정 ───
 const ENGINE_VERSION = IBD_ENGINE_VERSION;
@@ -91,7 +92,7 @@ const today = () => {
 class FatalApiError extends Error {}
 function checkFatal(e: unknown) {
   const msg = (e as Error)?.message ?? "";
-  if (/status: 020|사용한도|요청 제한/.test(msg)) throw new FatalApiError(msg);
+  if (isDartLimitError(msg)) throw new FatalApiError(msg);
 }
 
 /** 최근 분기말(오늘 이전) 목록 — 새 순 */
@@ -163,6 +164,8 @@ async function ensureReportLists(stocks: Stock[], through: string): Promise<Reco
   const need = stocks.filter((s) => !lists[s.corpCode] || lists[s.corpCode].fetchedThrough < through);
   console.log(`[목록] ${through} 기준 갱신 필요 ${need.length}개사`);
   const end = today();
+  let failed = 0;
+  let lastError = "";
   for (let i = 0; i < need.length; i += DART_BATCH_SIZE) {
     const batch = need.slice(i, i + DART_BATCH_SIZE);
     await Promise.all(
@@ -175,10 +178,18 @@ async function ensureReportLists(stocks: Stock[], through: string): Promise<Reco
           lists[s.corpCode] = { fetchedThrough: end, docs: [...merged.values()] };
         } catch (e) {
           checkFatal(e);
-          console.error(`[목록 ${s.code}] ${(e as Error).message}`);
+          failed += 1;
+          lastError = (e as Error).message;
+          console.error(`[목록 ${s.code}] ${lastError}`);
         }
       }),
     );
+    // 대부분 실패하면 DART 장애 — 실패한 회사는 fetchedThrough 가 그대로라 다음 실행에서 다시 받는다
+    const attempted = Math.min(i + DART_BATCH_SIZE, need.length);
+    if (attempted >= 60 && isDartOutage(failed, attempted)) {
+      saveJson(LISTS_PATH, lists);
+      throw new DartOutageError("공시목록", failed, attempted, lastError);
+    }
     if ((i / DART_BATCH_SIZE) % SAVE_INTERVAL === 0 || i + DART_BATCH_SIZE >= need.length) {
       saveJson(LISTS_PATH, lists);
       console.log(`[목록] ${Math.min(i + DART_BATCH_SIZE, need.length)}/${need.length}`);
@@ -186,6 +197,7 @@ async function ensureReportLists(stocks: Stock[], through: string): Promise<Reco
     await sleep(DART_DELAY_MS);
   }
   saveJson(LISTS_PATH, lists);
+  if (isDartOutage(failed, need.length)) throw new DartOutageError("공시목록", failed, need.length, lastError);
   return lists;
 }
 
@@ -225,6 +237,8 @@ async function collectFinancials(stocks: Stock[], asOf: string, lists: Record<st
   }
   console.log(`[재무 ${asOf}] 보고서 선택 ${Object.values(pick).filter(Boolean).length}/${stocks.length}, 신규 수집 ${todo.length}`);
   let done = 0;
+  let thrown = 0;
+  let lastError = "";
   for (let i = 0; i < todo.length; i += DART_BATCH_SIZE) {
     const batch = todo.slice(i, i + DART_BATCH_SIZE);
     // XBRL 재시도는 원자료가 있어도 DART 를 부른다 — 호출 간격 유지
@@ -239,11 +253,18 @@ async function collectFinancials(stocks: Stock[], asOf: string, lists: Record<st
           fin[rep.rceptNo] = res;
         } catch (e) {
           checkFatal(e);
-          fin[rep.rceptNo] = emptyFin(rep, (e as Error).message);
+          thrown += 1;
+          lastError = (e as Error).message;
+          fin[rep.rceptNo] = emptyFin(rep, lastError);
         }
         done += 1;
       }),
     );
+    // 예외로 끝난 재무 조회가 대부분이면 DART 장애 — 이 결과들은 needsRecompute 가 다음 실행에서 다시 계산한다
+    if (done >= 60 && isDartOutage(thrown, done)) {
+      saveJson(FIN_PATH, fin);
+      throw new DartOutageError(`재무 ${asOf}`, thrown, done, lastError);
+    }
     if ((i / DART_BATCH_SIZE) % SAVE_INTERVAL === 0 || i + DART_BATCH_SIZE >= todo.length) {
       saveJson(FIN_PATH, fin);
       console.log(`[재무 ${asOf}] ${done}/${todo.length}`);
@@ -511,7 +532,11 @@ async function main() {
   } catch (e) {
     if (e instanceof FatalApiError) {
       console.error(`\nDART 호출 한도 등으로 중단: ${e.message}\n진행 파일이 저장되어 있으니 내일 같은 명령으로 이어서 실행하세요.`);
-      process.exit(2);
+      process.exit(EXIT.RESUME);
+    }
+    if (e instanceof DartOutageError) {
+      console.error(`\n${e.message}\n기준일 파일을 쓰지 않았습니다. 진행 파일은 저장되어 있으니 DART 상태를 확인하고 다시 실행하세요.`);
+      process.exit(EXIT.OUTAGE);
     }
     throw e;
   }

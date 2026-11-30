@@ -23,6 +23,7 @@ import {
   type DartListDoc,
 } from "../src/services/opendart/document-parser";
 import { sliceBusinessSections } from "../src/services/opendart/section-slicer";
+import { DartOutageError, EXIT, isDartLimitError, isDartOutage } from "../src/services/opendart/dart-outage";
 
 // ─── 설정 ───
 const ALL_DATES = ["20250331", "20250630", "20250930", "20251231"];
@@ -166,6 +167,9 @@ async function fetchReportList(corpCode: string, bgnDe: string, endDe: string): 
     },
     timeout: 15000,
   });
+  // 상태 코드를 보지 않으면 한도 초과(020)·점검 중 응답이 "공시 없음"으로 바뀌어 옛 보고서로 스냅샷이 만들어진다
+  if (res.data?.status === "013") return [];
+  if (res.data?.status !== "000") throw new Error(`DART list: ${res.data?.message} (${res.data?.status})`);
   return res.data.list ?? [];
 }
 
@@ -204,38 +208,81 @@ async function main() {
   const listBgn = monthsBefore(sortedTargets[0], 15);
   const listEnd = sortedTargets[sortedTargets.length - 1];
   const listsMetaPath = path.join(SHARED_DIR, "report-lists.meta.json");
-  const listsMeta: { fetchedThrough?: string } = loadJson(listsMetaPath) ?? { fetchedThrough: "20251231" };
+  // pending = 지난 실행에서 목록 조회에 실패한 회사 - fetchedThrough 를 올려도 이 회사들은 다시 받는다
+  const listsMeta: { fetchedThrough?: string; pending?: string[] } = loadJson(listsMetaPath) ?? { fetchedThrough: "20251231" };
   const lists: Record<string, DartListDoc[]> = loadJson(LISTS_PATH) ?? {};
   const stale = (listsMeta.fetchedThrough ?? "") < listEnd;
-  const toList = roster.filter((r) => stale || !lists[r.corpCode]);
+  const pendingBefore = new Set(listsMeta.pending ?? []);
+  const toList = roster.filter((r) => stale || !lists[r.corpCode] || pendingBefore.has(r.corpCode));
   console.log(
     `[1단계] 공시목록: 기존 ${Object.keys(lists).length} / ${stale ? `기준일 ${listEnd}까지 갱신` : "미수집"} ${toList.length}`,
   );
 
-  let listDone = 0;
-  for (let i = 0; i < toList.length; i += BATCH_SIZE) {
-    const batch = toList.slice(i, i + BATCH_SIZE);
-    await Promise.all(
-      batch.map(async (r) => {
-        try {
-          const fresh = await fetchReportList(r.corpCode, listBgn, listEnd);
-          // 이전 기간 목록과 합친다 — 과거 기준일 스냅샷 재생성에도 쓰이므로 덮어쓰지 않는다
-          const merged = new Map([...(lists[r.corpCode] ?? []), ...fresh].map((d) => [d.rcept_no, d]));
-          lists[r.corpCode] = [...merged.values()];
-        } catch (e: any) {
-          console.error(`[list ${r.stockCode} ${r.name}] ${e.message}`);
-        }
-      })
-    );
-    listDone += batch.length;
-    if (listDone % (SAVE_INTERVAL * 10) === 0 || i + BATCH_SIZE >= toList.length) {
-      saveJson(LISTS_PATH, lists);
-      console.log(`[1단계] ${listDone}/${toList.length}`);
+  const failedCorps = new Set<string>();
+  let lastListError = "";
+  // complete=true: 대상 회사를 다 불렀다(실패한 회사만 pending) → 갱신 날짜를 올린다.
+  // complete=false: 한도·장애로 중간에 멈췄다 → 날짜를 그대로 둬서 다음 실행이 전 종목을 다시 받게 한다.
+  const saveListsMeta = (complete: boolean) =>
+    saveJson(listsMetaPath, {
+      fetchedThrough: complete && stale ? listEnd : listsMeta.fetchedThrough,
+      pending: complete ? [...failedCorps] : [...new Set([...pendingBefore, ...failedCorps])],
+    });
+  /** 한 번 훑기 - 시도한 회사 수를 돌려준다(장애로 일찍 멈추면 전체보다 적다) */
+  const listPass = async (targets: typeof roster, label: string): Promise<number> => {
+    let listDone = 0;
+    for (let i = 0; i < targets.length; i += BATCH_SIZE) {
+      const batch = targets.slice(i, i + BATCH_SIZE);
+      await Promise.all(
+        batch.map(async (r) => {
+          try {
+            const fresh = await fetchReportList(r.corpCode, listBgn, listEnd);
+            // 이전 기간 목록과 합친다 — 과거 기준일 스냅샷 재생성에도 쓰이므로 덮어쓰지 않는다
+            const merged = new Map([...(lists[r.corpCode] ?? []), ...fresh].map((d) => [d.rcept_no, d]));
+            lists[r.corpCode] = [...merged.values()];
+            failedCorps.delete(r.corpCode);
+          } catch (e: any) {
+            failedCorps.add(r.corpCode);
+            lastListError = e.message ?? String(e);
+            console.error(`[list ${r.stockCode} ${r.name}] ${lastListError}`);
+          }
+        })
+      );
+      listDone += batch.length;
+      if (listDone % (SAVE_INTERVAL * 10) === 0 || i + BATCH_SIZE >= targets.length) {
+        saveJson(LISTS_PATH, lists);
+        console.log(`[1단계${label}] ${listDone}/${targets.length} (실패 ${failedCorps.size})`);
+      }
+      // 한도 초과는 더 불러도 같은 결과 — 진행분을 남기고 다음 실행에서 이어받는다
+      if (isDartLimitError(lastListError)) {
+        saveJson(LISTS_PATH, lists);
+        saveListsMeta(false);
+        console.error(`[중단] DART 호출 한도: ${lastListError} — 다음 실행에서 이어서 수집`);
+        process.exit(EXIT.RESUME);
+      }
+      // 60개사를 넘게 불렀는데 대부분 실패하면 DART 장애 — 남은 호출을 낭비하지 않는다
+      if (listDone >= 60 && isDartOutage(failedCorps.size, listDone)) break;
+      if (i + BATCH_SIZE < targets.length) await sleep(DELAY_MS);
     }
-    if (i + BATCH_SIZE < toList.length) await sleep(DELAY_MS);
+    return listDone;
+  };
+  const attempted = await listPass(toList, "");
+  if (isDartOutage(failedCorps.size, attempted)) {
+    saveJson(LISTS_PATH, lists);
+    saveListsMeta(false);
+    throw new DartOutageError("공시목록", failedCorps.size, attempted, lastListError);
+  }
+  // 실패한 회사는 한 번 더 — 일시 오류가 대부분이다
+  if (failedCorps.size > 0) {
+    await sleep(5000);
+    await listPass(roster.filter((r) => failedCorps.has(r.corpCode)), " 재시도");
   }
   saveJson(LISTS_PATH, lists);
-  if (stale) saveJson(listsMetaPath, { fetchedThrough: listEnd });
+  saveListsMeta(true);
+  // 목록을 못 받은 회사가 남으면 스냅샷을 확정하지 않는다 — 옛 목록으로 고르면 기준일보다 이른 보고서가 들어간다
+  if (failedCorps.size > 0) {
+    console.error(`[중단] 공시목록 조회 실패 ${failedCorps.size}개사 — 다음 실행에서 이 회사들만 다시 받는다`);
+    process.exit(EXIT.RESUME);
+  }
 
   // ── 2단계: 필요한 문서 다운로드/추출 (rcept_no 단위 중복 제거 + 후보 폴백 체인) ──
   // 각 (회사, 날짜)는 "후보 체인의 첫 성공본"을 써야 하므로, 1순위부터 순서대로
@@ -298,10 +345,10 @@ async function main() {
             } catch (e: any) {
               // DART 일일 한도 초과는 문서 실패가 아니다 — FAILED 로 남기면 스냅샷이 영구히 비므로
               // 진행분을 저장하고 중단(종료코드 2)해 다음 실행에서 이어받는다.
-              if (/020|사용한도|요청 제한/.test(e.message ?? "")) {
+              if (isDartLimitError(e.message) || /020/.test(e.message ?? "")) {
                 saveJson(sectionsPath, sections);
                 console.error(`[중단] DART 호출 한도: ${e.message} — 다음 실행에서 이어서 수집`);
-                process.exit(2);
+                process.exit(EXIT.RESUME);
               }
               console.error(`[doc ${r.stockCode} ${cand.rcept_no}] ${e.message}`);
               sections[cand.rcept_no] = "FAILED";
@@ -388,7 +435,7 @@ async function main() {
       console.error(
         `[${date}] 개요 누락 ${ovNull}/${nAll} (${((ovNull / Math.max(nAll, 1)) * 100).toFixed(1)}%) — 한도 ${(maxOvNull * 100).toFixed(0)}% 초과, 스냅샷을 쓰지 않음`,
       );
-      process.exit(2);
+      process.exit(EXIT.RESUME);
     }
     const json = JSON.stringify(snapshot);
     fs.writeFileSync(path.join(BASE_DIR, `${date}.json`), json);
@@ -405,6 +452,10 @@ async function main() {
 }
 
 main().catch((e) => {
+  if (e instanceof DartOutageError) {
+    console.error(`\n${e.message}\n진행 파일은 저장했습니다. DART 상태를 확인하고 다시 실행하세요.`);
+    process.exit(EXIT.OUTAGE);
+  }
   console.error(e);
-  process.exit(1);
+  process.exit(EXIT.ERROR);
 });
