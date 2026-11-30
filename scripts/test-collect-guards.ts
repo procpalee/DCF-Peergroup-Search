@@ -3,12 +3,13 @@
  *   1. DART 한도·장애 판정(src/services/opendart/dart-outage.ts)
  *   2. 품질 검사 --failed-out 이 기준 초과 기준일만 적는지(지금 보유 캐시는 모두 통과해야 한다)
  *   3. 워크플로가 이 규칙들을 그대로 쓰는지(종료코드·캐시 저장·알림 단계)
+ *   4. 수집기 동시 실행 잠금(src/services/cache/run-lock.ts)
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   DartOutageError,
   EXIT,
@@ -83,6 +84,41 @@ async function main() {
     assert.match(wf, new RegExp(`WINDOW_LAST_DAY_UTC: "${lastDay}"`)); // cron 과 마지막 날이 어긋나지 않게
     assert.match(wf, /if: failure\(\) \|\| cancelled\(\)/);
     assert.match(wf, /issues: write/);
+  });
+
+  console.log("[4] 동시 실행 잠금");
+  const tsx = path.join(ROOT, "node_modules", "tsx", "dist", "cli.mjs");
+  const lockDir = fs.mkdtempSync(path.join(os.tmpdir(), "lock-"));
+  const holder = path.join(lockDir, "holder.ts");
+  const lockMod = path.join(ROOT, "src/services/cache/run-lock.ts").replace(/\\/g, "/");
+  fs.writeFileSync(
+    holder,
+    [
+      `import { acquireRunLock } from "${lockMod}";`,
+      `acquireRunLock(process.argv[2], "t");`,
+      `console.log("got");`,
+      `setTimeout(() => {}, Number(process.argv[3] ?? 0));`,
+    ].join("\n"),
+  );
+  const run = (ms: number) => spawnSync(process.execPath, [tsx, holder, lockDir, String(ms)], { encoding: "utf8" });
+  await test("살아 있는 프로세스가 잡고 있으면 종료코드 1", async () => {
+    const first = spawn(process.execPath, [tsx, holder, lockDir, "15000"], { stdio: "pipe" });
+    await new Promise<void>((res, rej) => {
+      first.stdout.on("data", (d) => String(d).includes("got") && res());
+      setTimeout(() => rej(new Error("첫 프로세스가 잠금을 잡지 못함")), 20000);
+    });
+    const second = run(0);
+    first.kill();
+    await new Promise((r) => first.on("exit", r));
+    assert.equal(second.status, 1);
+    assert.match(second.stderr, /이미 실행 중/);
+  });
+  await test("죽은 프로세스의 잠금은 넘겨받고, 끝나면 지운다", () => {
+    fs.writeFileSync(path.join(lockDir, ".t.lock"), "99999999 2026-11-30\n");
+    const r = run(0);
+    assert.equal(r.status, 0);
+    assert.match(r.stdout, /got/);
+    assert.ok(!fs.existsSync(path.join(lockDir, ".t.lock")));
   });
 
   console.log(`\n${passed}개 통과${process.exitCode ? " - 실패 있음" : ""}`);

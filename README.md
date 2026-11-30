@@ -141,6 +141,9 @@ npx tsx scripts/check-valuation-cache.ts                       # 품질 검사
 # 분기말 Peer 모집단 스냅샷 (분기말 직후 실행, 결과는 불변)
 npx tsx scripts/collect-peer-snapshot.ts --date 20260630
 npx tsx scripts/summarize-peer-snapshot.ts 20260630            # LLM 요약(로컬 수동)
+# 지난 분기말 소급 - 그 시점 로스터를 git 이력에서 꺼내 넘긴다(기준일 뒤 상장 종목은 listedDate 로 뺌)
+git show 047cd48:data/company-industry.json > data/peer-snapshot/_shared/rosters/company-industry_047cd48.json
+npx tsx scripts/collect-peer-snapshot.ts --date 20260331 --roster data/peer-snapshot/_shared/rosters/company-industry_047cd48.json --roster-source "data/company-industry.json @047cd48"
 
 # 사업보고서 본문 (연 1회, 수 시간)
 npx tsx scripts/collect-business-cache.ts
@@ -155,6 +158,7 @@ BLOB_READ_WRITE_TOKEN=... npx tsx scripts/upload-data-blob.ts
 ```
 
 DART 일일 호출 한도(키당 2만 회)에 걸리면 수집 스크립트는 진행 파일을 남기고 종료코드 2로 끝납니다. 같은 명령을 다시 실행하면 이어서 진행합니다.
+두 수집기는 진행 파일 폴더(`_shared`)에 잠금 파일을 두어 동시에 두 개가 돌지 못하게 합니다(셸을 멈춰도 node 수집기가 남을 수 있습니다 - 2026-11-30). Peer 수집기는 공시목록을 받은 날짜를 회사별(`report-lists.meta.json` `corpFetchedThrough`)로 기억합니다.
 DART 호출이 대부분 실패하면(60건 넘게 불러 절반 넘게 실패 - 점검·장애) 기준일 파일을 쓰지 않고 종료코드 3으로 끝납니다. Peer 수집기는 공시목록을 못 받은 회사가 한 곳이라도 남으면 스냅샷을 확정하지 않고 종료코드 2로 끝나며, 다음 실행에서 그 회사들만 다시 받습니다.
 
 ### 자동 수집 (GitHub Actions)

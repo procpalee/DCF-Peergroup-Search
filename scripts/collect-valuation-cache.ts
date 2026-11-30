@@ -34,6 +34,7 @@ import { fetchFinForReport, emptyFin, type FinResult } from "../src/services/val
 import { createFsRawStore } from "../src/services/valuation/raw-store-fs";
 import type { DartListDoc } from "../src/services/opendart/document-parser";
 import { DartOutageError, EXIT, isDartLimitError, isDartOutage } from "../src/services/opendart/dart-outage";
+import { acquireRunLock } from "../src/services/cache/run-lock";
 
 // ─── 설정 ───
 const ENGINE_VERSION = IBD_ENGINE_VERSION;
@@ -504,6 +505,7 @@ async function main() {
   }
   ensureDir(SHARED_DIR);
   ensureDir(PROGRESS_DIR);
+  acquireRunLock(SHARED_DIR, "collect-valuation-cache");
   const maxDate = dates[dates.length - 1];
   const allStocks = pickStocks(maxDate);
   try {

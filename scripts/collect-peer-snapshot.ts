@@ -8,6 +8,9 @@
  * 사용법:
  *   OPENDART_API_KEY=xxx npx tsx scripts/collect-peer-snapshot.ts            # 4개 분기 전체
  *   OPENDART_API_KEY=xxx npx tsx scripts/collect-peer-snapshot.ts --date 20251231
+ *   # 지난 분기말 소급: 그 시점 로스터(git 이력의 company-industry.json)를 넘긴다
+ *   npx tsx scripts/collect-peer-snapshot.ts --date 20260331 --roster roster.json --roster-source "company-industry.json @047cd48"
+ *   (로스터에 listedDate 가 있으면 기준일 뒤 상장 종목은 그 기준일 스냅샷에서 뺀다)
  *
  * 출력: data/peer-snapshot/{YYYYMMDD}.json.gz
  * 중간산출(재개용, gitignore): data/peer-snapshot/_shared/, _progress/
@@ -24,6 +27,7 @@ import {
 } from "../src/services/opendart/document-parser";
 import { sliceBusinessSections } from "../src/services/opendart/section-slicer";
 import { DartOutageError, EXIT, isDartLimitError, isDartOutage } from "../src/services/opendart/dart-outage";
+import { acquireRunLock } from "../src/services/cache/run-lock";
 
 // ─── 설정 ───
 const ALL_DATES = ["20250331", "20250630", "20250930", "20251231"];
@@ -122,9 +126,15 @@ function monthsBefore(yyyymmdd: string, months: number): string {
   return `${Math.floor(total / 12)}${String((total % 12) + 1).padStart(2, "0")}01`;
 }
 
+function argValue(name: string): string | null {
+  const i = process.argv.indexOf(name);
+  return i >= 0 ? process.argv[i + 1] ?? null : null;
+}
+
+/** --roster <file> 이 있으면 그 파일(지난 분기말 소급용), 없으면 현재 company-industry.json */
 function getRoster(): RosterEntry[] {
   const industry: Record<string, Omit<RosterEntry, "stockCode">> = JSON.parse(
-    fs.readFileSync(INDUSTRY_PATH, "utf8")
+    fs.readFileSync(argValue("--roster") ?? INDUSTRY_PATH, "utf8")
   );
   return Object.entries(industry).map(([stockCode, e]) => ({ stockCode, ...e }));
 }
@@ -195,10 +205,12 @@ async function main() {
   ensureDir(SHARED_DIR);
   ensureDir(SECTIONS_DIR);
   ensureDir(PROGRESS_DIR);
+  acquireRunLock(SHARED_DIR, "collect-peer-snapshot");
 
   // ── 0단계: 로스터 + 관리종목 ──
   const roster = getRoster();
-  console.log(`[로스터] ${roster.length}종목 (company-industry.json)`);
+  const rosterSource = argValue("--roster-source") ?? (argValue("--roster") ? path.basename(argValue("--roster")!) : "data/company-industry.json");
+  console.log(`[로스터] ${roster.length}종목 (${rosterSource})`);
   const adminSet = await fetchAdministrativeIssues();
 
   // ── 1단계: 회사당 정기공시 목록 수집 (재개 지원) ──
@@ -208,25 +220,36 @@ async function main() {
   const listBgn = monthsBefore(sortedTargets[0], 15);
   const listEnd = sortedTargets[sortedTargets.length - 1];
   const listsMetaPath = path.join(SHARED_DIR, "report-lists.meta.json");
-  // pending = 지난 실행에서 목록 조회에 실패한 회사 - fetchedThrough 를 올려도 이 회사들은 다시 받는다
-  const listsMeta: { fetchedThrough?: string; pending?: string[] } = loadJson(listsMetaPath) ?? { fetchedThrough: "20251231" };
+  // corpFetchedThrough = 회사별로 목록을 받은 마지막 날짜. 예전에는 전체 한 날짜(fetchedThrough)만 둬서,
+  // 그 갱신 때 로스터에 없던 회사(그 뒤 상장폐지)는 옛 목록으로 남았다(2026-11-30 소급 수집에서 27개사 발견).
+  // pending = 지난 실행에서 목록 조회에 실패한 회사.
+  const listsMeta: { fetchedThrough?: string; pending?: string[]; corpFetchedThrough?: Record<string, string> } =
+    loadJson(listsMetaPath) ?? { fetchedThrough: "20251231" };
   const lists: Record<string, DartListDoc[]> = loadJson(LISTS_PATH) ?? {};
-  const stale = (listsMeta.fetchedThrough ?? "") < listEnd;
+  const corpThrough: Record<string, string> = listsMeta.corpFetchedThrough ?? {};
+  // 회사별 기록이 없던 옛 meta 는 전체 날짜를 모든 회사에 적용(옛 동작 그대로)
+  const legacyThrough = listsMeta.corpFetchedThrough ? "" : listsMeta.fetchedThrough ?? "";
+  const throughOf = (corp: string) => corpThrough[corp] ?? legacyThrough;
   const pendingBefore = new Set(listsMeta.pending ?? []);
-  const toList = roster.filter((r) => stale || !lists[r.corpCode] || pendingBefore.has(r.corpCode));
-  console.log(
-    `[1단계] 공시목록: 기존 ${Object.keys(lists).length} / ${stale ? `기준일 ${listEnd}까지 갱신` : "미수집"} ${toList.length}`,
+  const toList = roster.filter(
+    (r) => !lists[r.corpCode] || pendingBefore.has(r.corpCode) || throughOf(r.corpCode) < listEnd,
   );
+  console.log(`[1단계] 공시목록: 기존 ${Object.keys(lists).length} / ${listEnd}까지 받을 회사 ${toList.length}`);
 
   const failedCorps = new Set<string>();
   let lastListError = "";
-  // complete=true: 대상 회사를 다 불렀다(실패한 회사만 pending) → 갱신 날짜를 올린다.
-  // complete=false: 한도·장애로 중간에 멈췄다 → 날짜를 그대로 둬서 다음 실행이 전 종목을 다시 받게 한다.
-  const saveListsMeta = (complete: boolean) =>
+  // 회사별 날짜는 받은 회사만 올라가므로, 한도·장애로 중간에 멈춰도 다음 실행은 못 받은 회사만 다시 받는다.
+  // 옛 meta 를 처음 바꿀 때는 전체 날짜를 그때까지 기록이 없던 회사에 채워 넣는다.
+  const saveListsMeta = (complete: boolean) => {
+    if (legacyThrough) {
+      for (const corp of Object.keys(lists)) if (!corpThrough[corp]) corpThrough[corp] = legacyThrough;
+    }
     saveJson(listsMetaPath, {
-      fetchedThrough: complete && stale ? listEnd : listsMeta.fetchedThrough,
+      fetchedThrough: listsMeta.fetchedThrough,
       pending: complete ? [...failedCorps] : [...new Set([...pendingBefore, ...failedCorps])],
+      corpFetchedThrough: corpThrough,
     });
+  };
   /** 한 번 훑기 - 시도한 회사 수를 돌려준다(장애로 일찍 멈추면 전체보다 적다) */
   const listPass = async (targets: typeof roster, label: string): Promise<number> => {
     let listDone = 0;
@@ -239,6 +262,7 @@ async function main() {
             // 이전 기간 목록과 합친다 — 과거 기준일 스냅샷 재생성에도 쓰이므로 덮어쓰지 않는다
             const merged = new Map([...(lists[r.corpCode] ?? []), ...fresh].map((d) => [d.rcept_no, d]));
             lists[r.corpCode] = [...merged.values()];
+            if (throughOf(r.corpCode) < listEnd) corpThrough[r.corpCode] = listEnd;
             failedCorps.delete(r.corpCode);
           } catch (e: any) {
             failedCorps.add(r.corpCode);
@@ -374,6 +398,8 @@ async function main() {
     const typeDist: Record<string, number> = {};
 
     for (const r of roster) {
+      // 기준일 뒤 상장 종목 제외(상장일을 모르면 포함) - 밸류에이션 캐시와 같은 규칙
+      if (r.listedDate && r.listedDate.replace(/-/g, "") > date) continue;
       const docs = lists[r.corpCode];
       if (!docs || docs.length === 0) continue;
       const cands = selectPeriodicReportCandidates(docs, date);
@@ -422,7 +448,7 @@ async function main() {
         snapshotDate: date,
         builtAt: new Date().toISOString(),
         companyCount: Object.keys(companies).length,
-        rosterSource: "data/company-industry.json (KRX KIND corpList 기준 상장사)",
+        rosterSource: `${rosterSource} (KRX KIND corpList 기준 상장사)`,
         notes:
           "빌드 시점 상장 목록 기준. 스냅샷일~빌드일 사이 상장폐지 종목은 미포함될 수 있으며 industryCode는 빌드 시점 값임 (DART/KRX API로 소급 재구성 불가).",
       },
