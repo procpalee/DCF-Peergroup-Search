@@ -28,6 +28,7 @@ import {
 import { sliceBusinessSections } from "../src/services/opendart/section-slicer";
 import { DartOutageError, EXIT, isDartLimitError, isDartOutage } from "../src/services/opendart/dart-outage";
 import { acquireRunLock } from "../src/services/cache/run-lock";
+import { splitListedRoster } from "../src/services/cache/listed-roster";
 
 // ─── 설정 ───
 const ALL_DATES = ["20250331", "20250630", "20250930", "20251231"];
@@ -131,12 +132,17 @@ function argValue(name: string): string | null {
   return i >= 0 ? process.argv[i + 1] ?? null : null;
 }
 
-/** --roster <file> 이 있으면 그 파일(지난 분기말 소급용), 없으면 현재 company-industry.json */
-function getRoster(): RosterEntry[] {
+/**
+ * --roster <file> 이 있으면 그 파일(지난 분기말 소급용), 없으면 현재 company-industry.json.
+ * market 이 KOSPI·KOSDAQ 이 아닌 행(KIND 목록 없이 들어간 비상장·상장폐지 회사)은 뺀다 - listed-roster.ts 머리말.
+ */
+function getRoster(): { roster: RosterEntry[]; excluded: RosterEntry[] } {
   const industry: Record<string, Omit<RosterEntry, "stockCode">> = JSON.parse(
     fs.readFileSync(argValue("--roster") ?? INDUSTRY_PATH, "utf8")
   );
-  return Object.entries(industry).map(([stockCode, e]) => ({ stockCode, ...e }));
+  const all = Object.entries(industry).map(([stockCode, e]) => ({ stockCode, ...e }));
+  const { listed, excluded } = splitListedRoster(all);
+  return { roster: listed, excluded };
 }
 
 /** KIND 관리종목 목록 (best-effort — 실패 시 null) */
@@ -208,9 +214,13 @@ async function main() {
   acquireRunLock(SHARED_DIR, "collect-peer-snapshot");
 
   // ── 0단계: 로스터 + 관리종목 ──
-  const roster = getRoster();
+  const { roster, excluded: rosterExcluded } = getRoster();
   const rosterSource = argValue("--roster-source") ?? (argValue("--roster") ? path.basename(argValue("--roster")!) : "data/company-industry.json");
   console.log(`[로스터] ${roster.length}종목 (${rosterSource})`);
+  if (rosterExcluded.length > 0) {
+    const sample = rosterExcluded.slice(0, 5).map((r) => `${r.stockCode} ${r.name}`).join(", ");
+    console.warn(`[로스터] 시장구분(KOSPI·KOSDAQ) 없는 ${rosterExcluded.length}종목 제외 - 예: ${sample}`);
+  }
   const adminSet = await fetchAdministrativeIssues();
 
   // ── 1단계: 회사당 정기공시 목록 수집 (재개 지원) ──
@@ -449,6 +459,8 @@ async function main() {
         builtAt: new Date().toISOString(),
         companyCount: Object.keys(companies).length,
         rosterSource: `${rosterSource} (KRX KIND corpList 기준 상장사)`,
+        // 로스터 파일에 시장구분 없는 행이 있었을 때만 남긴다(그 행은 스냅샷에 넣지 않음)
+        ...(rosterExcluded.length > 0 ? { rosterExcluded: rosterExcluded.length } : {}),
         notes:
           "빌드 시점 상장 목록 기준. 스냅샷일~빌드일 사이 상장폐지 종목은 미포함될 수 있으며 industryCode는 빌드 시점 값임 (DART/KRX API로 소급 재구성 불가).",
       },

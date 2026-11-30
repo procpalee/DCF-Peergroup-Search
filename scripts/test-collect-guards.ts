@@ -4,6 +4,8 @@
  *   2. 품질 검사 --failed-out 이 기준 초과 기준일만 적는지(지금 보유 캐시는 모두 통과해야 한다)
  *   3. 워크플로가 이 규칙들을 그대로 쓰는지(종료코드·캐시 저장·알림 단계)
  *   4. 수집기 동시 실행 잠금(src/services/cache/run-lock.ts)
+ *   5. 상장사 로스터 지키기(src/services/cache/listed-roster.ts) - KIND 목록이 막히면 갱신을 멈추고,
+ *      수집기는 시장구분 없는 행을 뺀다. 보유 company-industry.json 은 상장사만이어야 한다.
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -17,6 +19,12 @@ import {
   isDartOutage,
   OUTAGE_MIN_ATTEMPTS,
 } from "../src/services/opendart/dart-outage";
+import {
+  checkKrxListing,
+  countByMarket,
+  MIN_MARKET_COUNT,
+  splitListedRoster,
+} from "../src/services/cache/listed-roster";
 
 let passed = 0;
 async function test(name: string, fn: () => void | Promise<void>) {
@@ -119,6 +127,49 @@ async function main() {
     assert.equal(r.status, 0);
     assert.match(r.stdout, /got/);
     assert.ok(!fs.existsSync(path.join(lockDir, ".t.lock")));
+  });
+
+  console.log("[5] 상장사 로스터");
+  const prev = { KOSPI: 824, KOSDAQ: 1766 };
+  await test("KIND 목록이 비면 멈춘다(2026-11-29 403)", () => {
+    const p = checkKrxListing({ KOSPI: 0, KOSDAQ: 0 }, prev);
+    assert.equal(p.length, 2);
+  });
+  await test("한 시장만 받아도 멈춘다", () => {
+    const p = checkKrxListing({ KOSPI: 824, KOSDAQ: 0 }, prev);
+    assert.equal(p.length, 1);
+    assert.match(p[0], /KOSDAQ/);
+  });
+  await test("직전보다 10% 넘게 줄면 멈추고, 몇 건 증감은 통과", () => {
+    assert.equal(checkKrxListing({ KOSPI: 700, KOSDAQ: 1766 }, prev).length, 1);
+    assert.deepEqual(checkKrxListing({ KOSPI: 820, KOSDAQ: 1771 }, prev), []);
+    // 처음 만들 때(직전 0건)는 최소 건수만 본다
+    assert.deepEqual(checkKrxListing({ KOSPI: MIN_MARKET_COUNT.KOSPI, KOSDAQ: MIN_MARKET_COUNT.KOSDAQ }, { KOSPI: 0, KOSDAQ: 0 }), []);
+  });
+  await test("수집기 로스터는 시장구분 없는 행을 뺀다", () => {
+    const { listed, excluded } = splitListedRoster([
+      { code: "a", market: "KOSPI" },
+      { code: "b", market: "KOSDAQ" },
+      { code: "c" },
+      { code: "d", market: "KONEX" },
+      { code: "e", market: "" },
+    ]);
+    assert.deepEqual(listed.map((r) => r.code), ["a", "b"]);
+    assert.deepEqual(excluded.map((r) => r.code), ["c", "d", "e"]);
+  });
+  await test("보유 company-industry.json 은 상장사만", () => {
+    const rows = Object.values(
+      JSON.parse(fs.readFileSync(path.join(ROOT, "data/company-industry.json"), "utf8")) as Record<string, { market?: string }>,
+    );
+    const { excluded } = splitListedRoster(rows);
+    assert.equal(excluded.length, 0, `시장구분 없는 행 ${excluded.length}건`);
+    assert.deepEqual(checkKrxListing(countByMarket(rows), { KOSPI: 0, KOSDAQ: 0 }), []);
+  });
+  await test("갱신 스크립트가 KIND 실패를 삼키지 않는다", () => {
+    const src = fs.readFileSync(path.join(ROOT, "scripts/update-industry-data.ts"), "utf8");
+    assert.match(src, /checkKrxListing\(/);
+    assert.doesNotMatch(src, /krxListedCodes\.size > 0/); // 목록이 비면 거르지 않던 옛 분기
+    assert.match(src, /process\.exit\(1\)/);
   });
 
   console.log(`\n${passed}개 통과${process.exitCode ? " - 실패 있음" : ""}`);

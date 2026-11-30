@@ -12,6 +12,7 @@
 import fs from "fs";
 import path from "path";
 import axios from "axios";
+import { checkKrxListing, countByMarket } from "../src/services/cache/listed-roster";
 
 // Load .env.local if present
 for (const envFile of [".env.local", ".env"]) {
@@ -57,42 +58,57 @@ interface KrxCompanyInfo {
 }
 
 /**
- * KRX KIND corpList 다운로드.
+ * KRX KIND corpList 다운로드. 시장마다 3번까지 다시 시도하고, 그래도 실패하면 예외를 던진다.
+ * (예전에는 실패를 빈 목록으로 삼켜 "거르지 않음"이 됐다 - src/services/cache/listed-roster.ts 머리말)
  * 컬럼: [회사명, 시장, 종목코드, 업종명, 주요제품, 상장일, 결산월, 대표자, 홈페이지, 지역]
  */
 async function fetchKrxListedCompanies(): Promise<Map<string, KrxCompanyInfo>> {
   const result = new Map<string, KrxCompanyInfo>();
-  try {
-    const fetchMarket = async (marketType: string, market: "KOSPI" | "KOSDAQ") => {
-      const res = await axios.get(`http://kind.krx.co.kr/corpgeneral/corpList.do?method=download&searchType=13&marketType=${marketType}`, {
-        responseType: "arraybuffer",
-        timeout: 15000,
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0"
-        }
-      });
-      const html = new TextDecoder("euc-kr").decode(res.data);
-      const rows = html.match(/<tr[^>]*>[\s\S]*?<\/tr>/g) ?? [];
-      for (const row of rows) {
-        const cells = [...row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((m) =>
-          m[1].replace(/<[^>]+>/g, "").trim()
-        );
-        // 종목코드는 3번째 컬럼 (searchType=13 다운로드 포맷)
-        if (cells.length < 7 || !/^\d{6}$/.test(cells[2])) continue;
-        result.set(cells[2], {
-          market,
-          listedDate: cells[5],
-          accMonth: cells[6].replace(/월$/, ""),
-        });
+  const fetchMarket = async (marketType: string, market: "KOSPI" | "KOSDAQ") => {
+    const res = await axios.get(`https://kind.krx.co.kr/corpgeneral/corpList.do?method=download&searchType=13&marketType=${marketType}`, {
+      responseType: "arraybuffer",
+      timeout: 30000,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0"
       }
-    };
+    });
+    const html = new TextDecoder("euc-kr").decode(res.data);
+    const rows = html.match(/<tr[^>]*>[\s\S]*?<\/tr>/g) ?? [];
+    for (const row of rows) {
+      const cells = [...row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((m) =>
+        m[1].replace(/<[^>]+>/g, "").trim()
+      );
+      // 종목코드는 3번째 컬럼 (searchType=13 다운로드 포맷)
+      if (cells.length < 7 || !/^\d{6}$/.test(cells[2])) continue;
+      result.set(cells[2], {
+        market,
+        listedDate: cells[5],
+        accMonth: cells[6].replace(/월$/, ""),
+      });
+    }
+  };
+  const withRetry = async (marketType: string, market: "KOSPI" | "KOSDAQ") => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await fetchMarket(marketType, market);
+      } catch (err: any) {
+        console.warn(`KRX KIND ${market} 목록 조회 실패(${attempt}/3): ${err?.message ?? err}`);
+        if (attempt >= 3) throw err;
+        await new Promise((r) => setTimeout(r, attempt * 10_000));
+      }
+    }
+  };
 
-    await fetchMarket("stockMkt", "KOSPI");
-    await fetchMarket("kosdaqMkt", "KOSDAQ");
-  } catch (err) {
-    console.error("Failed to fetch KRX listed companies.", err);
-  }
+  await withRetry("stockMkt", "KOSPI");
+  await withRetry("kosdaqMkt", "KOSDAQ");
   return result;
+}
+
+/** 갱신을 멈춘다 - 파일을 쓰지 않으므로 워크플로의 커밋 단계도 돌지 않는다 */
+function abort(reason: string): never {
+  console.error(`[중단] ${reason}`);
+  console.error("company-industry.json 을 쓰지 않았습니다. 직전 상장사 목록이 그대로 남습니다.");
+  process.exit(1);
 }
 
 async function fetchCompanyInfo(corpCode: string): Promise<{ induty_code: string; corp_name: string } | null> {
@@ -112,43 +128,49 @@ async function fetchCompanyInfo(corpCode: string): Promise<{ induty_code: string
 
 async function main() {
   // 0. KRX 상장사 목록 조회 (시장구분/결산월/상장일 포함, API 키 불필요)
+  // KIND 목록이 없으면 무엇이 상장사인지 알 수 없다 - DART 종목코드에는 상장폐지 회사도 남아 있으므로 대신 쓰지 않는다
   console.log("Fetching KRX listed companies...");
-  const krxCompanies = await fetchKrxListedCompanies();
+  let krxCompanies: Map<string, KrxCompanyInfo>;
+  try {
+    krxCompanies = await fetchKrxListedCompanies();
+  } catch (err: any) {
+    abort(`KRX KIND 상장사 목록을 받지 못했습니다(${err?.message ?? err}).`);
+  }
   const krxListedCodes = new Set(krxCompanies.keys());
   console.log(`Found KRX active listed companies: ${krxListedCodes.size}`);
 
-  // 1. corp-codes.json에서 상장사만 추출
-  console.log("Loading corp-codes.json...");
-  const corpCodes: CorpCodeEntry[] = JSON.parse(fs.readFileSync(CORP_CODES_PATH, "utf8"));
-  let listed = corpCodes
-    .filter((c) => c.stock_code && c.stock_code.trim() !== "")
-    .map((c) => ({ ...c, stock_code: c.stock_code.padStart(6, "0") }));
-  console.log(`OpenDART valid stock codes: ${listed.length}`);
-
-  if (krxListedCodes.size > 0) {
-    listed = listed.filter((c) => krxListedCodes.has(c.stock_code));
-    console.log(`Filtered overlapping with KRX: ${listed.length}`);
-  }
-
-  // 2. 기존 캐시 로드 및 정제
+  // 2. 기존 캐시 로드 (KIND 목록 점검에 직전 시장별 건수가 필요해 먼저 읽는다)
   let existing: Record<string, CompanyIndustryEntry> = {};
   if (fs.existsSync(OUTPUT_PATH)) {
     existing = JSON.parse(fs.readFileSync(OUTPUT_PATH, "utf8"));
     console.log(`Existing cache: ${Object.keys(existing).length} entries`);
+  }
+  const fetchedCounts = countByMarket(krxCompanies.values());
+  const previousCounts = countByMarket(Object.values(existing));
+  console.log(`KRX 시장별: KOSPI ${fetchedCounts.KOSPI} / KOSDAQ ${fetchedCounts.KOSDAQ} (직전 ${previousCounts.KOSPI} / ${previousCounts.KOSDAQ})`);
+  const problems = checkKrxListing(fetchedCounts, previousCounts);
+  if (problems.length > 0) abort(`KRX KIND 상장사 목록이 비정상입니다: ${problems.join("; ")}`);
 
-    // KRX 상장사 목록에 없는 종목(상장폐지/중복) 제거
-    if (krxListedCodes.size > 0) {
-      let cleaned = 0;
-      for (const stockCode of Object.keys(existing)) {
-        if (!krxListedCodes.has(stockCode)) {
-          delete existing[stockCode];
-          cleaned++;
-        }
-      }
-      if (cleaned > 0) {
-        console.log(`Cleaned ${cleaned} unlisted/duplicate entries from existing cache.`);
-      }
+  // 1. corp-codes.json에서 상장사만 추출
+  console.log("Loading corp-codes.json...");
+  const corpCodes: CorpCodeEntry[] = JSON.parse(fs.readFileSync(CORP_CODES_PATH, "utf8"));
+  const withStockCode = corpCodes
+    .filter((c) => c.stock_code && c.stock_code.trim() !== "")
+    .map((c) => ({ ...c, stock_code: c.stock_code.padStart(6, "0") }));
+  console.log(`OpenDART valid stock codes: ${withStockCode.length}`);
+  const listed = withStockCode.filter((c) => krxListedCodes.has(c.stock_code));
+  console.log(`Filtered overlapping with KRX: ${listed.length}`);
+
+  // 2-0. KRX 상장사 목록에 없는 종목(상장폐지/중복) 제거
+  let cleaned = 0;
+  for (const stockCode of Object.keys(existing)) {
+    if (!krxListedCodes.has(stockCode)) {
+      delete existing[stockCode];
+      cleaned++;
     }
+  }
+  if (cleaned > 0) {
+    console.log(`Cleaned ${cleaned} unlisted/duplicate entries from existing cache.`);
   }
 
   // 2-1. 기존 엔트리에 KRX 정보(market/accMonth/listedDate) 보강
@@ -199,13 +221,15 @@ async function main() {
     );
 
     for (const r of results) {
-      if (r.info) {
-        const krx = krxCompanies.get(r.stockCode);
+      const krx = krxCompanies.get(r.stockCode);
+      if (r.info && krx) {
         existing[r.stockCode] = {
           name: r.info.corp_name,
           corpCode: r.corpCode,
           industryCode: r.info.induty_code,
-          ...(krx ? { market: krx.market, accMonth: krx.accMonth, listedDate: krx.listedDate } : {}),
+          market: krx.market,
+          accMonth: krx.accMonth,
+          listedDate: krx.listedDate,
         };
         fetched++;
       } else {
