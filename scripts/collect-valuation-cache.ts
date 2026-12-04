@@ -3,12 +3,14 @@
  *
  * 사용법:
  *   npx tsx scripts/collect-valuation-cache.ts 20251231 20260331   # 지정 기준일
- *   npx tsx scripts/collect-valuation-cache.ts --latest             # 아직 없는 최근 분기말 1개
+ *   npx tsx scripts/collect-valuation-cache.ts --latest             # 손볼 최근 분기말 1개(없음·옛 정책·엔진 판·공시 기한 지남)
  *   npx tsx scripts/collect-valuation-cache.ts 20251231 --financials-only   # (하위호환 - 이제 항상 재무만 수집)
  *   npx tsx scripts/collect-valuation-cache.ts 20260331 --codes 005930,000660 --out /tmp/kvd   # 시범(일부 종목, 별도 폴더)
  *   npx tsx scripts/collect-valuation-cache.ts 20260630 --financials-only --recompute-all   # 엔진 판이 바뀐 보고서를 전부 재계산
  *
- * 재무 시점: 기준일 "당시" 공시된 최신 정기보고서(사업·반기·분기) — report-asof.ts.
+ * 재무 시점(2026-12-05 변경): 기준일의 보고기간 정기보고서 — 분기말 기준일이면 그 날짜로 끝나는 보고기간의 보고서
+ *   (20260930 → 분기보고서 2026.09). 수집할 때 아직 공시 전이면 그보다 앞선 보고서로 채우고 meta.stats.periodPending 에 센다.
+ *   분·반기보고서 기한(45일)과 사업보고서 기한(90일)이 지난 뒤 --latest 가 그 기준일을 한 번씩 다시 고른다 — report-asof.ts.
  * 이자부부채: 재무상태표 본문 기준 엔진 v2(ibd-engine.ts) + 필요 시 XBRL 주석 보충.
  * 주식수: DART 유통주식수를 기준일 상장주식수(금융위원회 주식시세정보, DATA_GO_KR_API_KEY 가 있을 때)와 대조해 단위 오류 보정.
  * 주가·베타는 수집하지 않는다(2026-10-31): 네이버 약관은 자동 수집을 금지하고, 공공데이터 시세는 제3자 제공·재배포 금지라
@@ -29,7 +31,10 @@ import {
   sanitizeShares, migrateIbdMessages, normalizeCompactIbd, IBD_ENGINE_VERSION, XBRL_ERROR_MSG, EXCEEDS_TL_MSG,
   type CompactIbd, type IbdTuple,
 } from "../src/services/opendart/ibd-engine";
-import { fetchPeriodicReports, selectAsOfReport, monthsBeforeDate, type AsOfReport } from "../src/services/opendart/report-asof";
+import {
+  fetchPeriodicReports, selectReportForDate, hasTargetPeriodReport, monthsBeforeDate, targetPeriodEnd, type AsOfReport,
+} from "../src/services/opendart/report-asof";
+import { FIN_POLICY, needsPeriodRefresh } from "../src/services/cache/valuation-policy";
 import { fetchFinForReport, emptyFin, type FinResult } from "../src/services/valuation/asof-financials";
 import { createFsRawStore } from "../src/services/valuation/raw-store-fs";
 import type { DartListDoc } from "../src/services/opendart/document-parser";
@@ -119,8 +124,13 @@ function parseArgs() {
   const dates = args.filter((a) => /^\d{8}$/.test(a));
   if (args.includes("--latest")) {
     const missing = recentQuarterEnds(4).find((d) => {
-      const m = loadJson<{ engine?: string; stats?: { xbrlError?: number } }>(path.join(BASE_DIR, `${d}.meta.json`));
-      return !fs.existsSync(path.join(BASE_DIR, `${d}.json`)) || m?.engine !== ENGINE_VERSION || (m.stats?.xbrlError ?? 0) > 0;
+      const m = loadJson<{
+        engine?: string; financialsPolicy?: string; generatedAt?: string; stats?: { xbrlError?: number; periodPending?: number };
+      }>(path.join(BASE_DIR, `${d}.meta.json`));
+      if (!fs.existsSync(path.join(BASE_DIR, `${d}.json`)) || m?.engine !== ENGINE_VERSION || (m.stats?.xbrlError ?? 0) > 0) return true;
+      // 옛 정책(기준일 당시 공시분)으로 만든 파일, 또는 공시 전에 만들어 앞선 보고서가 남아 있고 공시 기한이 지난 파일
+      if (m.financialsPolicy !== FIN_POLICY) return true;
+      return needsPeriodRefresh(d, m.generatedAt, m.stats?.periodPending, today());
     });
     if (missing) dates.push(missing);
   }
@@ -154,7 +164,7 @@ function getStocks(asOf: string): Stock[] {
 
 // ─── 1. 공시 목록 ───
 
-async function ensureReportLists(stocks: Stock[], through: string): Promise<Record<string, ListsEntry>> {
+async function ensureReportLists(stocks: Stock[], through: string, dates: string[]): Promise<Record<string, ListsEntry>> {
   const lists: Record<string, ListsEntry> = loadJson(LISTS_PATH) ?? {};
   // Peer 스냅샷이 모아 둔 목록(2025 말까지)으로 초기화 — 2025 기준일은 추가 조회 불필요
   if (Object.keys(lists).length === 0 && fs.existsSync(PEER_LISTS_PATH)) {
@@ -162,9 +172,14 @@ async function ensureReportLists(stocks: Stock[], through: string): Promise<Reco
     for (const [corp, docs] of Object.entries(peer)) lists[corp] = { fetchedThrough: "20251231", docs };
     console.log(`[목록] Peer 스냅샷 목록 ${Object.keys(lists).length}개사로 초기화`);
   }
-  const need = stocks.filter((s) => !lists[s.corpCode] || lists[s.corpCode].fetchedThrough < through);
-  console.log(`[목록] ${through} 기준 갱신 필요 ${need.length}개사`);
+  // 기준일 뒤에 공시되는 보고서를 쓰므로, 대상 보고기간 보고서가 목록에 없으면 오늘까지 다시 받는다(하루 한 번)
   const end = today();
+  const need = stocks.filter((s) => {
+    const l = lists[s.corpCode];
+    if (!l || l.fetchedThrough < through) return true;
+    return l.fetchedThrough < end && dates.some((d) => !hasTargetPeriodReport(l.docs, d, s.accMonth));
+  });
+  console.log(`[목록] ${through} 기준 갱신 필요 ${need.length}개사`);
   let failed = 0;
   let lastError = "";
   for (let i = 0; i < need.length; i += DART_BATCH_SIZE) {
@@ -232,7 +247,7 @@ async function collectFinancials(stocks: Stock[], asOf: string, lists: Record<st
   const pick: Record<string, string | null> = {}; // code → rcept_no
   const todo: { s: Stock; rep: AsOfReport }[] = [];
   for (const s of stocks) {
-    const rep = selectAsOfReport(lists[s.corpCode]?.docs ?? [], asOf, s.accMonth);
+    const rep = selectReportForDate(lists[s.corpCode]?.docs ?? [], asOf, s.accMonth);
     pick[s.code] = rep?.rceptNo ?? null;
     if (rep && (!fin[rep.rceptNo] || needsRecompute(fin[rep.rceptNo], rep.rceptNo))) todo.push({ s, rep });
   }
@@ -417,7 +432,10 @@ function assemble(
   const stats = {
     total: 0, noReport: 0, ibdNull: 0, ibdExcluded: 0, xbrlSupplemented: 0, ibdChecks: 0, ibdPartial: 0, qualityHeld: 0,
     xbrlError: 0, sharesFixed: 0, sharesNull: 0,
+    // 대상 보고기간 보고서가 아직 없어 그보다 앞선 보고서로 채운 종목(공시 뒤 다시 수집하면 바뀜)
+    periodPending: 0,
   };
+  const targetPeriod = targetPeriodEnd(asOf).slice(0, 6);
   const engineMix: Record<string, number> = {};
   for (const s of stocks) {
     const f0 = pick[s.code] ? fin[pick[s.code]!] : null;
@@ -425,6 +443,7 @@ function assemble(
       const ev = f0.engine ?? "ibd-v2.0";
       engineMix[ev] = (engineMix[ev] ?? 0) + 1;
       if (isXbrlRetry(f0)) stats.xbrlError += 1;
+      if (f0.report.period < targetPeriod) stats.periodPending += 1;
     }
     const held = f0 ? qualityHold(f0, lists[s.corpCode]?.docs ?? [], fin) : null;
     const f: FinResult | null = f0 && held ? { ...f0, ibd: null, fundamentals: null, error: `데이터 품질 보류: ${held}` } : f0;
@@ -509,7 +528,7 @@ async function main() {
   const maxDate = dates[dates.length - 1];
   const allStocks = pickStocks(maxDate);
   try {
-    const lists = await ensureReportLists(allStocks, maxDate);
+    const lists = await ensureReportLists(allStocks, maxDate, dates);
     for (const asOf of dates) {
       console.log(`\n══ ${asOf} ══`);
       const stocks = pickStocks(asOf);
@@ -525,7 +544,8 @@ async function main() {
         engine: Object.keys(engineMix).every((k) => k === ENGINE_VERSION) ? ENGINE_VERSION : `${ENGINE_VERSION}(혼합)`,
         engineMix,
         generatedAt: new Date().toISOString(),
-        financialsPolicy: "기준일 당시 공시된 최신 정기보고서",
+        financialsPolicy: FIN_POLICY,
+        targetPeriod: targetPeriodEnd(asOf).slice(0, 6),
         stats,
       };
       fs.writeFileSync(path.join(dest, `${asOf}.meta.json`), JSON.stringify(meta, null, 2) + "\n");

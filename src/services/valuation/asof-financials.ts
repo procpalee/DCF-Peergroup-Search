@@ -2,7 +2,7 @@
  * 기준일 시점 재무 조회 — 수집 스크립트(collect-valuation-cache)와 실시간 도구
  * (valuation_get_data 비캐시 경로)가 같은 규칙을 쓰도록 한 곳에 둔다.
  *
- *  1. 기준일 당시 최신 정기보고서 선택(report-asof)
+ *  1. 평가기준일의 보고기간 정기보고서 선택(report-asof - 조회 시점에 없으면 그보다 앞선 보고서)
  *  2. 재무상태표 → 이자부부채 엔진 v2, 필요 시 XBRL 주석 보충
  *  3. 현금·자본·실적(fundamentals)
  *  4. 주식수 — 해당 보고서 → (3분기면) 같은 해 반기 → 직전 사업보고서
@@ -17,7 +17,10 @@ import {
 } from "../opendart/ibd-engine";
 import { fetchXbrlXmlStatus, parseXbrlInstantFactSets, summarizeXbrlDebt, type XbrlFacts, type XbrlScope } from "../opendart/xbrl-debt-facts";
 import type { DartFinancialItem } from "../opendart/types";
-import { fetchPeriodicReports, selectAsOfReport, monthsBeforeDate, type AsOfReport } from "../opendart/report-asof";
+import {
+  fetchPeriodicReports, selectReportForDate, monthsBeforeDate, monthsAfterDate, targetPeriodEnd, type AsOfReport,
+} from "../opendart/report-asof";
+import { todayKst } from "../cache/snapshot-lag";
 import { extractFundamentals, type Fundamentals } from "../opendart/fundamentals";
 
 export interface FinResult {
@@ -269,14 +272,30 @@ export async function fetchFinForReport(
   return base;
 }
 
-/** 실시간 도구용 — 공시 목록 조회부터 한 번에(기준일 전 24개월 목록) */
+/**
+ * 실시간 도구용 — 공시 목록에서 평가기준일의 보고기간 보고서를 고른다.
+ * 목록은 대상 분기 말 24개월 전부터 12개월 뒤(오늘을 넘지 않음)까지 - 기준일 뒤에 공시된 보고서도 잡는다.
+ */
+export async function resolveReportForDate(
+  c: CompanyRef,
+  valuationDate: string,
+  apiKey?: string,
+): Promise<AsOfReport | null> {
+  const target = targetPeriodEnd(valuationDate);
+  const today = todayKst();
+  const horizon = monthsAfterDate(target, 12);
+  const end = horizon < today ? horizon : today;
+  const docs = await fetchPeriodicReports(c.corpCode, monthsBeforeDate(target, 24), end, apiKey);
+  return selectReportForDate(docs, valuationDate, c.accMonth ?? undefined);
+}
+
+/** 실시간 도구용 — 공시 목록 조회부터 재무 계산까지 한 번에 */
 export async function resolveAsOfFinancials(
   c: CompanyRef,
-  asOf: string,
+  valuationDate: string,
   apiKey?: string,
 ): Promise<FinResult | null> {
-  const docs = await fetchPeriodicReports(c.corpCode, monthsBeforeDate(asOf, 24), asOf, apiKey);
-  const rep = selectAsOfReport(docs, asOf, c.accMonth ?? undefined);
+  const rep = await resolveReportForDate(c, valuationDate, apiKey);
   if (!rep) return null;
   return fetchFinForReport(c, rep, apiKey);
 }

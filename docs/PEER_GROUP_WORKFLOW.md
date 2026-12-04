@@ -137,9 +137,28 @@ valuation_get_data(
 
 #### ⚠️ 파라미터 규칙
 - `stock_codes`: **최대 10개** 배열. 단일 종목은 문자열도 허용.
-- `valuation_date`: 분기말(`YYYY0331` / `YYYY0630` / `YYYY0930` / `YYYY1231`)이면 캐시로 즉시 응답. 그 외 날짜도 같은 규칙으로 실시간 계산(느림).
+- `valuation_date`: 분기말(`YYYY0331` / `YYYY0630` / `YYYY0930` / `YYYY1231`)이든 아니든 재무는 대상 분기 말(기준일 이하 마지막 분기 말)의 캐시로 답합니다. 캐시가 없거나 캐시에 든 보고서가 앞선 보고기간이면 같은 규칙으로 실시간 확인합니다(느림).
 - `ibd_detail`: 기본 `false` — 이자부부채는 총액과 구역·범주별 소계만. 계정 단위 근거가 필요하면(검토·조서) `true` 로 `ibd.lines` 까지 받는다.
-- `year`: 더 이상 쓰지 않습니다. 재무는 **평가기준일 당시 공시된 최신 정기보고서**로 자동 선택되고(예: 20250630 → 2025 1분기보고서), `financials.report` 에 표시됩니다.
+- `year`: 더 이상 쓰지 않습니다. 재무는 **평가기준일의 보고기간 정기보고서**로 자동 선택되고 `financials.report` 에 표시됩니다(2026-12-05 변경 - 그 전에는 기준일 당시 공시된 최신 정기보고서였습니다).
+
+#### 재무 시점 규칙 (2026-12-05)
+시가총액은 기준일 종가인데 이자부부채가 한 분기 전 보고서 값이면 날짜가 어긋나므로, 재무도 기준일의 보고기간에 맞춥니다.
+
+| 평가기준일 | 쓰는 보고서 | 예 |
+|---|---|---|
+| 분기 말(3/31·6/30·9/30·12/31) | 그 날짜로 끝나는 보고기간의 정기보고서. 공시일이 기준일보다 늦어도 조회 시점에 공시되어 있으면 씁니다 | 20260930 → 분기보고서 (2026.09), 공시 2026-11 |
+| 분기 말이 아닌 날 | 기준일 직전 분기 말의 정기보고서 | 20261115 → 분기보고서 (2026.09) |
+| 위 보고서가 조회 시점에 아직 없음 | 그보다 앞선 가장 최근 정기보고서 + `basis="prior"` | 20260930 을 2026-10-05 에 조회 → 반기보고서 (2026.06) |
+
+`financials.report` 항목:
+- `name`: 쓴 보고서 이름, `filedDate`: 공시일, `period`: 보고기간 YYYYMM
+- `periodEnd`: **재무 기준일**(보고기간 종료일 YYYYMMDD)
+- `matchesValuationDate`: 재무 기준일이 평가기준일과 같은 날이면 `true`
+- `targetPeriodEnd`: 평가기준일에 대응하는 분기 말
+- `basis`: `target`(대상 보고기간의 보고서) / `prior`(대상 보고서를 쓸 수 없어 앞선 보고서)
+- `note`: 재무 기준일이 평가기준일과 다를 때 그 사유
+
+`basis="prior"` 이면 `note` 문장을 사용자에게 그대로 전하고, 그 값으로 확정하지 마세요 - 해당 보고서가 공시된 뒤 다시 조회하면 이자부부채·비지배지분·주식수가 바뀝니다. 조서에는 조회일과 `financials.report` 를 함께 남깁니다. 같은 기준일이라도 공시 전후로 답이 달라질 수 있는 것은 이 도구뿐이고, `peergroup_get_population` 의 모집단·`populationHash`·사업내용은 스냅샷 그대로입니다(사업내용은 기준일 당시 공시된 보고서).
 
 #### 반환 포맷 (compact JSON — 종목당)
 ```json
@@ -166,9 +185,10 @@ valuation_get_data(
   "pretaxIncome": 56789,
   "marketCap": { "price": 72000, "shares": 5969782550, "total": 429824343600000, "sharesNote": "보정·대체 시에만" },
   "financials": {
-    "report": { "rceptNo": "…", "name": "분기보고서 (2025.09)", "filedDate": "20251114", "period": "202509", "fs": "CFS" },
+    "report": { "rceptNo": "…", "name": "사업보고서 (2025.12)", "filedDate": "20260318", "period": "202512", "fs": "CFS",
+                "periodEnd": "20251231", "targetPeriodEnd": "20251231", "matchesValuationDate": true, "basis": "target" },
     "cash": 0, "shortTermDeposits": 0, "equityParent": 0, "revenue": 0, "operatingIncome": 0,
-    "netIncomeParent": 0, "incomeTax": 0, "incomeMonths": 9
+    "netIncomeParent": 0, "incomeTax": 0, "incomeMonths": 12
   },
   "derived": { "netDebt": 0, "enterpriseValue": 0, "note": "…" }
 }

@@ -112,7 +112,7 @@ export interface DartListDoc {
   rcept_dt: string;
 }
 
-const isAmend = (nm: string) => /\[.*정정.*\]/.test(nm);
+export const isAmend = (nm: string) => /\[.*정정.*\]/.test(nm);
 
 /**
  * 후보 공시 목록을 순서대로 시도하여 "사업의 내용" 섹션을 추출.

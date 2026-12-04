@@ -8,7 +8,8 @@ import { getCachedValuation } from "../cache/valuation-cache";
 import { getIndustryName } from "../opendart/ksic-codes";
 import { sanitizeShares, type CompactIbd } from "../opendart/ibd-engine";
 import { formatIbd, type IbdOutput } from "../valuation/ibd-output";
-import { resolveAsOfFinancials, type FinResult } from "../valuation/asof-financials";
+import { resolveReportForDate, fetchFinForReport, type FinResult } from "../valuation/asof-financials";
+import { describeBasis, targetPeriodEnd, type AsOfReport, type FinancialBasis } from "../opendart/report-asof";
 
 // ─── 스키마 ───
 
@@ -20,9 +21,9 @@ const ValuationDataInputSchema = z.object({
   stock_code: z.string().min(1).max(10).optional()
     .describe("단일 종목코드 6자리 (stock_codes 대신 사용 가능)"),
   valuation_date: z.string().regex(/^\d{8}$/, "평가기준일은 YYYYMMDD 형식이어야 합니다")
-    .describe("⚠️[필수] 평가기준일 YYYYMMDD. 모를 경우 임의의 오늘 날짜를 넣지 말고 반드시 사용자에게 확인하세요. 베타 조회일 및 사업연도 결정에 사용"),
+    .describe("⚠️[필수] 평가기준일 YYYYMMDD. 모를 경우 임의의 오늘 날짜를 넣지 말고 반드시 사용자에게 확인하세요. 베타 조회일 및 재무 보고기간 결정에 사용"),
   year: z.string().regex(/^\d{4}$/).optional()
-    .describe("(사용하지 않음 — 하위호환용) 재무 보고서는 평가기준일 당시 공시된 최신 정기보고서로 자동 선택됩니다."),
+    .describe("(사용하지 않음 — 하위호환용) 재무 보고서는 평가기준일의 보고기간(기준일 이하 마지막 분기 말) 정기보고서로 자동 선택됩니다."),
   ibd_detail: z.boolean().optional()
     .describe("true 면 이자부부채를 계정 행 단위(ibd.lines: [계정명, 금액, 범주])까지 반환. 기본 false — 총액·구역별/범주별 소계만"),
   api_key: z.string().optional()
@@ -54,8 +55,13 @@ export interface CompactResult {
   marketCap: { price: number | null; shares: number | null; total: number | null; sharesNote?: string };
   /** 종가·베타 출처와 종가 거래일. 이용자 키가 없거나 조회가 실패하면 error */
   market?: { source: string; priceDate: string | null; note?: string; error?: string };
-  /** 사용 보고서와 현금·자본·실적(손익은 incomeMonths 개월 누적) */
-  financials?: ({ report: { rceptNo: string; name: string; filedDate: string; period: string; fs: string | null } } & Record<string, unknown>) | null;
+  /**
+   * 사용 보고서와 현금·자본·실적(손익은 incomeMonths 개월 누적).
+   * report 의 periodEnd(재무 기준일)·targetPeriodEnd·matchesValuationDate·basis·note 는 출력할 때 붙인다(캐시 파일에는 없음).
+   */
+  financials?: ({
+    report: { rceptNo: string; name: string; filedDate: string; period: string; fs: string | null } & Partial<FinancialBasis>;
+  } & Record<string, unknown>) | null;
   derived?: { netDebt: number; enterpriseValue: number | null; note: string };
 }
 
@@ -72,12 +78,17 @@ export function registerValuationDataTool(server: McpServer): void {
       description: `DCF 밸류에이션에 필요한 핵심 데이터를 조회합니다. 최대 10개 종목을 한 번에 배치 조회합니다.
 
 [시점 규칙]
-- 재무(이자부부채·비지배지분·현금·자본·실적·주식수): 평가기준일 당시 이미 공시된 최신 정기보고서
-  (예: 2025-03-31 → 2024 사업보고서, 2025-06-30 → 2025 1분기보고서). 사용 보고서는 financials.report 에 표시.
+- 재무(이자부부채·비지배지분·현금·자본·실적·주식수): 평가기준일의 보고기간 정기보고서 - 시가총액(기준일 종가)과 날짜를 맞춘다.
+  기준일이 분기 말(3/31·6/30·9/30·12/31)이면 그 날짜로 끝나는 보고기간의 보고서(예: 2026-09-30 → 분기보고서 2026.09),
+  분기 말이 아니면 직전 분기 말 보고서(예: 2026-11-15 → 분기보고서 2026.09). 공시일이 기준일보다 늦어도 조회 시점에 공시되어 있으면 쓴다.
+  조회 시점에 그 보고서가 없으면 그보다 앞선 보고서로 답한다 - financials.report.basis="prior" 이고 note 에 사유가 있으니
+  그 문장을 사용자에게 그대로 전달하세요(공시 뒤 다시 조회하면 값이 바뀜).
+  financials.report: name(쓴 보고서), periodEnd(재무 기준일 = 보고기간 종료일), matchesValuationDate(재무 기준일 = 평가기준일 여부),
+  targetPeriodEnd(기준일에 대응하는 분기 말), basis(target|prior), filedDate(공시일).
 - 주가: 평가기준일(이전 최근 거래일) 종가. 베타: 기준일까지의 수정주가 + KOSPI 지수 회귀.
 - 주가·베타는 금융위원회 주식시세·지수시세(공공데이터포털)를 이용자 본인 키로 요청 때 조회한다(2020-01-02 이후, T+1).
   키가 없으면 재무만 돌려주고 market.error 에 키 설정 방법을 싣는다 — 그 문장을 사용자에게 그대로 전달하세요.
-- 재무는 분기말이면 사전 수집 캐시로 즉시 응답, 그 외 날짜는 같은 규칙으로 실시간 계산.
+- 재무는 대상 분기 말의 사전 수집 캐시에 그 보고기간 보고서가 있으면 즉시 응답, 없거나 캐시가 앞선 보고서이면 같은 규칙으로 실시간 확인(DART).
 
 [⚠️ 필수 입력 — 둘 다 없으면 호출이 거부됩니다]
 1. 종목코드 (stock_codes 또는 stock_code). 회사명만 있으면 먼저 search_stock 으로 종목코드를 조회하세요.
@@ -94,7 +105,7 @@ export function registerValuationDataTool(server: McpServer): void {
   checks 는 원문 확인이 필요한 경고, notes 는 참고. 금융업(은행·보험·증권·여신전문·금융지주)은 ibd=null 이고 ibdExcluded 에 사유.
 - nci: 비지배지분, pretaxIncome: 세전이익
 - marketCap: { price, shares(유통주식수), total, sharesNote(주식수 보정·대체 설명) }, market: { source, priceDate(종가 거래일), note, error }
-- financials: 사용 보고서 + cash·shortTermDeposits·equityParent·revenue·operatingIncome·netIncomeParent·incomeTax (손익은 incomeMonths 개월 누적)
+- financials: 사용 보고서(report - 위 시점 규칙의 항목 포함) + cash·shortTermDeposits·equityParent·revenue·operatingIncome·netIncomeParent·incomeTax (손익은 incomeMonths 개월 누적)
 - derived: netDebt(이자부부채−현금−단기금융상품), enterpriseValue(시가총액+순차입금+비지배지분)
 
 [Peer 워크플로우 Step 4]
@@ -123,16 +134,21 @@ Peer Group이 확정된 후 최대 10개 stock_codes 배열로 "한 번만" 호�
         const key = datagokrKey(extra?.requestInfo?.headers);
         const market = key ? await fetchMarketBatch(codes, valuationDate, key) : null;
 
-        // 2. 재무: 분기말 캐시 우선, 미스 종목만 라이브(DART)
+        // 2. 재무: 대상 분기 말 캐시에 그 보고기간 보고서가 있으면 캐시, 아니면 라이브(DART)로 확인.
+        //    캐시가 대상 보고서 공시 전에 만들어졌으면 앞선 보고서가 들어 있다 - 그때는 공시 목록을 다시 본다.
+        const finDate = targetPeriodEnd(valuationDate);
+        const targetPeriod = finDate.slice(0, 6);
         const resultMap = new Map<string, StoredResult>();
-        const uncachedCodes: string[] = [];
+        const live: { code: string; cached: StoredResult | null }[] = [];
         for (const code of codes) {
-          const hit = await getCachedValuation(code, valuationDate);
-          if (hit) resultMap.set(code, hit);
-          else uncachedCodes.push(code);
+          const hit = await getCachedValuation(code, finDate);
+          if (hit && hit.financials?.report?.period === targetPeriod) resultMap.set(code, { ...hit, valuationDate });
+          else live.push({ code, cached: hit });
         }
         const liveResults = await Promise.all(
-          uncachedCodes.map((code) => processCompany(code, valuationDate, apiKey, market?.get(code)?.listedShares ?? null)),
+          live.map(({ code, cached }) =>
+            processCompany(code, valuationDate, apiKey, market?.get(code)?.listedShares ?? null, cached),
+          ),
         );
         for (const r of liveResults) resultMap.set(r.code, r);
 
@@ -151,34 +167,45 @@ Peer Group이 확정된 후 최대 10개 stock_codes 배열로 "한 번만" 호�
   );
 }
 
-// ─── 종목별 처리 (비캐시 기준일) ───
+// ─── 종목별 처리 (캐시에 대상 보고기간 보고서가 없는 종목) ───
 
 /**
- * 캐시에 없는 기준일 — 수집 스크립트와 같은 규칙으로 계산한다.
- *  재무: 기준일 당시 공시된 최신 정기보고서(asof-financials) — 이자부부채 엔진 v2
+ * 캐시로 답할 수 없는 종목 — 수집 스크립트와 같은 규칙으로 계산한다.
+ *  재무: 평가기준일의 보고기간 정기보고서(asof-financials) — 이자부부채 엔진 v2
  *  주식수: DART 유통주식수를 기준일 상장주식수(이용자 키로 조회한 시세, 없으면 대조 생략)와 대조해 단위 오류 보정
  *  주가·베타는 withMarket 에서 붙인다.
+ * cached(대상 분기 말 캐시에 든 앞선 보고서 결과)가 있으면, 공시 목록에서 더 최근 보고기간 보고서를
+ * 찾았을 때만 다시 계산하고 아니면 캐시 결과를 그대로 쓴다(품질 보류·직전 대비 경고가 붙은 쪽).
  */
 async function processCompany(
   code: string,
   valuationDate: string,
   apiKey: string | undefined,
   listedShares: number | null,
+  cached: StoredResult | null = null,
 ): Promise<StoredResult> {
+  const fromCache = cached ? { ...cached, valuationDate } : null;
   const corpCode = await resolveCorpCode(code);
   const info = await getCompanyInfo(code, apiKey).catch(() => null);
   const industryCode = info?.induty_code || null;
+  const ref = { corpCode, industryCode, accMonth: info?.acc_mt || "12" };
+
+  let rep: AsOfReport | null = null;
+  try {
+    rep = await resolveReportForDate(ref, valuationDate, apiKey);
+  } catch {
+    rep = null;
+  }
+  if (fromCache && (!rep || rep.period <= (cached?.financials?.report?.period ?? ""))) return fromCache;
 
   let fin: FinResult | null = null;
   try {
-    fin = await resolveAsOfFinancials(
-      { corpCode, industryCode, accMonth: info?.acc_mt || "12" },
-      valuationDate,
-      apiKey,
-    );
+    fin = rep ? await fetchFinForReport(ref, rep, apiKey) : null;
   } catch {
     fin = null;
   }
+  // 더 최근 보고서를 찾았지만 재무를 못 받았으면 캐시 결과로 답한다(basis="prior" 로 표시됨)
+  if (fromCache && (!fin || (fin.error && !fin.ibd && !fin.fundamentals))) return fromCache;
 
   // 상장주식수가 없으면(키 없음) 단위 대조 없이 DART 값을 그대로 쓴다. DART 주식수가 없을 때의 대체는 withMarket 에서
   const sh = fin?.sharesDart ? sanitizeShares(fin.sharesDart, listedShares) : { shares: null, note: "DART 주식수 없음" };
@@ -217,9 +244,17 @@ async function processCompany(
 
 // ─── 유틸리티 ───
 
-/** 베타 출력을 Weekly-2Y, Monthly-5Y 두 가지로만 축소하고, 이자부부채 요약/상세를 만들고, 순차입금·EV 보조값을 붙인다 */
+/**
+ * 베타 출력을 Weekly-2Y, Monthly-5Y 두 가지로만 축소하고, 이자부부채 요약/상세를 만들고, 순차입금·EV 보조값을 붙인다.
+ * 재무 시점 항목(재무 기준일·평가기준일과 같은지·대상 보고서인지)은 여기서 보고기간과 기준일로 계산해 붙인다.
+ */
 function finalize(s: StoredResult, ibdDetail: boolean): CompactResult {
-  const r: CompactResult = { ...s, ibd: formatIbd(s.ibd, ibdDetail) };
+  const rp = s.financials?.report;
+  const financials =
+    s.financials && rp?.period
+      ? { ...s.financials, report: { ...rp, ...describeBasis(rp.period, s.valuationDate) } }
+      : s.financials;
+  const r: CompactResult = { ...s, ...(financials !== undefined ? { financials } : {}), ibd: formatIbd(s.ibd, ibdDetail) };
   const w = r.beta.weekly?.["2Y"];
   const m = r.beta.monthly?.["5Y"];
   const cash = (r.financials?.cash ?? null) as number | null;

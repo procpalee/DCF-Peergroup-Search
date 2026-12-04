@@ -10,7 +10,7 @@
  */
 import fs from "fs";
 import path from "path";
-import { selectAsOfReport } from "../src/services/opendart/report-asof";
+import { selectReportForDate } from "../src/services/opendart/report-asof";
 import { fetchFinForReport, ensureXbrlFacts, needsXbrlFetch } from "../src/services/valuation/asof-financials";
 import { createFsRawStore } from "../src/services/valuation/raw-store-fs";
 import type { DartListDoc } from "../src/services/opendart/document-parser";
@@ -68,7 +68,7 @@ async function main() {
   const entries: CorpusEntry[] = [];
   for (const [code, e] of Object.entries(industry)) {
     if (e.listedDate && e.listedDate.replace(/-/g, "") > asOf) continue;
-    const rep = selectAsOfReport(lists[e.corpCode]?.docs ?? [], asOf, e.accMonth ?? "12");
+    const rep = selectReportForDate(lists[e.corpCode]?.docs ?? [], asOf, e.accMonth ?? "12");
     if (!rep) continue;
     entries.push({
       code,
@@ -101,7 +101,7 @@ async function main() {
           const complete = raw0 && raw0.shares && (!withXbrl || !needsXbrlFetch(raw0));
           if (complete) return;
           network = true;
-          const rep = selectAsOfReport(lists[en.corpCode]?.docs ?? [], asOf, en.accMonth)!;
+          const rep = selectReportForDate(lists[en.corpCode]?.docs ?? [], asOf, en.accMonth)!;
           try {
             await fetchFinForReport(en, rep, apiKey, checkFatal, store, prevFin[en.rceptNo]);
             const raw = store.get(en.rceptNo);

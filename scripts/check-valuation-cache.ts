@@ -16,7 +16,7 @@ const DIR = path.resolve(__dirname, "../data/valuation-cache");
 
 /** 전체 종목 대비 허용 비율 */
 const LIMITS = {
-  noReport: 0.05, // 기준일 당시 정기보고서를 못 고른 종목
+  noReport: 0.05, // 기준일의 보고기간 이하 정기보고서를 못 고른 종목
   sharesNull: 0.03,
   ibdChecks: 0.2, // 이자부부채 산정 경고가 붙은 종목
   sharesJump: 0.02, // 직전 분기 대비 주식수 3배 이상 변동
@@ -108,6 +108,12 @@ for (const d of dates) {
     `  · 금융업 제외 ${s.ibdExcluded}, 주석 보충 ${s.xbrlSupplemented}, 주식수 단위 보정 ${s.sharesFixed}` +
       (s.ibdPartial != null ? `, 이자부부채 일부 누락 가능(partial) ${s.ibdPartial}, 품질 보류 ${s.qualityHeld ?? 0}` : ""),
   );
+  // 대상 보고기간 보고서가 아직 없어 앞선 보고서로 채운 종목 - 공시 전에 만든 캐시면 정상이라 기준에 넣지 않는다
+  if (s.periodPending != null) {
+    console.log(`  · 앞선 보고서로 채움(대상 보고기간 ${meta.targetPeriod ?? "-"} 미공시 등) ${s.periodPending} - 공시 기한 뒤 --latest 가 다시 수집`);
+  } else {
+    console.log("  · 옛 재무 시점 정책(기준일 당시 공시분)으로 만든 파일 - 다시 수집해야 기준일의 보고기간 보고서가 된다");
+  }
   if (failed) failedDates.push(d);
   failed = failed || failedBefore;
 }

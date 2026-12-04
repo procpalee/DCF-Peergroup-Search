@@ -45,7 +45,9 @@ const mcpHandler = createMcpHandler(
     instructions:
       "한국 상장사 밸류에이션 데이터 서버. 분기말 기준 이자부부채·현금·실적과 기준일 종가·시가총액·베타(valuation_get_data), " +
       "결정론적 Peer 모집단(peergroup_get_population), 업종 검색·사업보고서 본문을 제공한다. " +
-      "재무는 평가기준일 당시 공시된 최신 정기보고서 기준이며, 사용 보고서가 응답에 표시된다. " +
+      "재무는 평가기준일의 보고기간 정기보고서 기준이다(분기 말이면 그 날짜로 끝나는 보고기간, 아니면 직전 분기 말 - 공시일이 기준일 뒤여도 쓴다). " +
+      "사용 보고서·재무 기준일(periodEnd)·평가기준일과 같은지(matchesValuationDate)가 financials.report 에 표시되고, " +
+      "그 보고서가 아직 공시 전이라 앞선 보고서를 썼으면 basis=prior 와 note 가 붙는다 - note 를 사용자에게 그대로 전달한다. " +
       "종가·베타는 이용자 본인의 공공데이터포털 키(datagokr_key)로 조회하며, 키가 없으면 응답의 market.error 안내를 사용자에게 그대로 전달한다. " +
       "Peer 분석 순서는 docs/PEER_GROUP_WORKFLOW.md 를 따른다.",
   },
