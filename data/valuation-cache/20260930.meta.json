@@ -1,0 +1,24 @@
+{
+  "valuationDate": "20260930",
+  "engine": "ibd-v2.3.1",
+  "engineMix": {
+    "ibd-v2.3.1": 2575
+  },
+  "generatedAt": "2026-12-05T03:52:24.725Z",
+  "financialsPolicy": "기준일의 보고기간 정기보고서(공시 전이면 직전 보고서)",
+  "targetPeriod": "202609",
+  "stats": {
+    "total": 2578,
+    "noReport": 3,
+    "ibdNull": 0,
+    "ibdExcluded": 59,
+    "xbrlSupplemented": 162,
+    "ibdChecks": 230,
+    "ibdPartial": 169,
+    "qualityHeld": 0,
+    "xbrlError": 0,
+    "sharesFixed": 5,
+    "sharesNull": 49,
+    "periodPending": 23
+  }
+}

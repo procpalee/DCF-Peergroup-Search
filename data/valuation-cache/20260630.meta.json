@@ -2,22 +2,23 @@
   "valuationDate": "20260630",
   "engine": "ibd-v2.3.1",
   "engineMix": {
-    "ibd-v2.3.1": 2589
+    "ibd-v2.3.1": 2565
   },
-  "generatedAt": "2026-09-30T20:14:12.130Z",
-  "financialsPolicy": "기준일 당시 공시된 최신 정기보고서",
+  "generatedAt": "2026-12-05T03:52:20.176Z",
+  "financialsPolicy": "기준일의 보고기간 정기보고서(공시 전이면 직전 보고서)",
+  "targetPeriod": "202606",
   "stats": {
-    "total": 2592,
+    "total": 2568,
     "noReport": 3,
     "ibdNull": 1,
-    "ibdExcluded": 60,
-    "xbrlSupplemented": 162,
-    "ibdChecks": 211,
-    "ibdPartial": 140,
-    "qualityHeld": 0,
+    "ibdExcluded": 58,
+    "xbrlSupplemented": 295,
+    "ibdChecks": 164,
+    "ibdPartial": 100,
+    "qualityHeld": 1,
     "xbrlError": 0,
-    "sharesFixed": 11,
-    "sharesNull": 58
-  },
-  "marketFieldsRemoved": "2026-10-31 베타·종가·시가총액 제거(시세는 도구가 이용자 키로 조회)"
+    "sharesFixed": 4,
+    "sharesNull": 48,
+    "periodPending": 15
+  }
 }
